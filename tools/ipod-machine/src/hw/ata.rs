@@ -746,7 +746,8 @@ impl Ata {
 
     pub(crate) fn write(&mut self, off: u32, val: u8) {
         if off < 0x100 {
-            self.cfg[off as usize] = val;
+            // IDE0_CFG bit 3 reports the interrupt latch; a write of it is not stored.
+            self.cfg[off as usize] = if off == 0x28 { val & !0x08 } else { val };
             // Writing the clear bits acknowledges the controller interrupt.
             if off == 0x28 && val & 0x30 != 0 {
                 self.irq_pending = false;

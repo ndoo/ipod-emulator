@@ -645,6 +645,8 @@ pub struct Memory {
     pub ide_irq_latch_off: bool,
     /// When the drive's next completion is due, as a value of `usec`. See `arm_ide_irq`.
     pub ide_irq_due: Option<u32>,
+    /// Whether the pending completion has reached IDE0_CFG bit 3 while its line was masked.
+    ide_latch_shown: bool,
     /// The core wrote CPU_CTRL's sleep bit and is waiting for an interrupt. Consumed by
     /// [`Machine::run`], which is the only place that knows when the next one is due.
     pub cpu_sleep: bool,
@@ -3363,6 +3365,7 @@ impl Memory {
             self.fire_ide_irq();
         }
         self.ide_irq_due = Some(self.usec.wrapping_add(IDE_COMPLETION_USEC));
+        self.ide_latch_shown = false;
         self.ide_irq_raised += 1;
         self.note_ide_event(IDE_EV_ARMED);
     }
@@ -3389,6 +3392,13 @@ impl Memory {
         // machine can lose it in the meantime, because there is nothing to lose yet.
         let (_, en_stat, _, _) = Core::Cpu.int_regs();
         if self.read32(en_stat) & (1 << IDE_IRQ) == 0 {
+            // The latch follows the drive's pin whatever the CPU masks: a driver may poll it
+            // without ever enabling the line. Set it once, so that clearing it holds.
+            if !std::mem::replace(&mut self.ide_latch_shown, true) {
+                if let Some((_, dev)) = &mut self.ata {
+                    dev.irq_pending = true;
+                }
+            }
             self.note_ide_event(IDE_EV_ASSERTED_MASKED);
             self.ide_irq_due = Some(self.usec.wrapping_add(IDE_COMPLETION_USEC));
             return;
@@ -5046,6 +5056,7 @@ impl Machine {
             ide_cfg_ack_off: false,
             ide_irq_latch_off: false,
             ide_irq_due: None,
+            ide_latch_shown: false,
             cpu_sleep: false,
             slept_usec: 0,
             sleeps: 0,
