@@ -637,7 +637,9 @@ impl Ata {
                 self.status = ATA_DRDY | ATA_DSC;
                 self.irq_pending = true;
             }
-            0xe7 | 0xea | 0xef | 0x00 => {
+            // 0xc6 is SET MULTIPLE MODE: READ MULTIPLE hands over a sector at a time here, which
+            // satisfies any block size.
+            0xc6 | 0xe7 | 0xea | 0xef | 0x00 => {
                 // SET FEATURES subcommand 0x03 is "set transfer mode", and the mode is in the
                 // sector-count register: bits 7:3 select the family, bits 2:0 the mode number.
                 // Remembering it is what lets IDENTIFY report back which mode is actually in
@@ -650,7 +652,7 @@ impl Ata {
                         _ => {}
                     }
                 }
-                // FLUSH CACHE / INIT PARAMS / SET FEATURES / NOP — nothing to do, report ready.
+                // SET MULTIPLE / FLUSH CACHE / SET FEATURES / NOP — nothing to do, report ready.
                 self.status = ATA_DRDY | ATA_DSC;
                 self.irq_pending = true;
             }
