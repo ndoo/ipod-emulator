@@ -1374,6 +1374,14 @@ fn main() {
                     }
                 }
             }
+            // --pmu-lowbat=SECONDS : the cell falls below the BVMC threshold at that simulated
+            // time; the part raises LOWBAT and forces STANDBY 8 s later unless TOTRST restarts it.
+            if let Some(v) = args.iter().find_map(|a| a.strip_prefix("--pmu-lowbat=")) {
+                if let Ok(secs) = v.parse::<u64>() {
+                    pmu.lowbat_at = Some(secs * 1_000_000);
+                    println!("  pcf50605 LOWBAT at {secs} s");
+                }
+            }
             m.mem.pmu = Some(pmu);
             println!("  pcf50605 modelled at i2c 0x08");
         }
@@ -2615,6 +2623,18 @@ fn main() {
             );
         }
         if let Some(pmu) = &m.mem.pmu {
+            if let Some(at) = pmu.lowbat_at {
+                println!(
+                    "\npcf50605 LOWBAT from {:.1} s: {} TOTRST writes, last at {:.1} s; {}",
+                    at as f64 / 1e6,
+                    pmu.totrst.0,
+                    pmu.totrst.1 as f64 / 1e6,
+                    match pmu.forced_standby {
+                        Some(t) => format!("FORCED STANDBY at {:.1} s", t as f64 / 1e6),
+                        None => "no forced standby".to_string(),
+                    }
+                );
+            }
             if !pmu.adc_log.is_empty() {
                 // From the device's uncapped per-channel tally, not from the ordered log below it.
                 // This histogram used to be built from a log that stops at 4 096 conversions.

@@ -3309,7 +3309,7 @@ impl Memory {
     /// interrupt, and one that clears the enable and then the status does.
     ///
     /// Bit 6 follows the PMU when one is modelled: low while it has an unmasked event latched.
-    fn gpioa_sync(&mut self, cleared: u32) {
+    pub(crate) fn gpioa_sync(&mut self, cleared: u32) {
         let mut input = self.word_at(GPIOA_INPUT_VAL);
         if let Some(pmu) = &self.pmu {
             input = if pmu.irq_line() { input & !GPIOA_PMU_IRQ } else { input | GPIOA_PMU_IRQ };
@@ -3681,7 +3681,9 @@ impl Memory {
                 if self.pmu.is_some() && dev >> 1 == Pcf50605::ADDR {
                     let len = (((val >> 1) & 3) as usize + 1).min(4);
                     let read = val & 0x20 != 0;
+                    let usec = self.usec as u64;
                     let pmu = self.pmu.as_mut().unwrap();
+                    pmu.lowbat_tick(usec);
                     pmu.transfer(val, d);
                     if read {
                         // Latch the received bytes into the real data registers rather than
@@ -8134,6 +8136,13 @@ pub fn install_game_stubs(&mut self, exe_stem: &str, o: GameStubs) -> bool {
                 }
                 if self.mem.usb.as_ref().is_some_and(|u| u.quit_requested()) {
                     return Stop::Exited;
+                }
+                // The low battery time-out runs on time, not on the host talking to the part.
+                let usec = self.mem.usec as u64;
+                if let Some(p) = self.mem.pmu.as_mut().filter(|p| p.lowbat_at.is_some()) {
+                    if p.lowbat_tick(usec) {
+                        self.mem.gpioa_sync(0);
+                    }
                 }
             }
             // **The other core's turn.** Interleaved rather than threaded: one interpreter, two

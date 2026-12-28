@@ -118,6 +118,19 @@ pub struct Pcf50605 {
     pub adc_by_channel: BTreeMap<u8, (u64, u16)>,
     pub reads: u64,
     pub writes: u64,
+    /// `--pmu-lowbat=SECONDS`: simulated time at which the cell falls below the BVMC threshold.
+    /// From then on BVMC bit 0 reads 1, INT3 bit 6 (LOWBAT) is raised once, and the part's 8 s
+    /// time-out runs: if the host has not restarted it by writing OOCC1 bit 1 (TOTRST) within
+    /// 8 s, the part forces STANDBY. The datasheet's own description, section 8.15.
+    pub lowbat_at: Option<u64>,
+    lowbat_raised: bool,
+    tot_deadline: Option<u64>,
+    lowbat_now: u64,
+    /// When the time-out forced STANDBY, in simulated µs. The model records it and lets the run
+    /// go on, so a test can read when it happened rather than only that it did.
+    pub forced_standby: Option<u64>,
+    /// TOTRST writes, and the time of the last one.
+    pub totrst: (u64, u64),
 }
 
 impl Default for Pcf50605 {
@@ -153,6 +166,12 @@ impl Pcf50605 {
             adc_by_channel: BTreeMap::new(),
             reads: 0,
             writes: 0,
+            lowbat_at: None,
+            lowbat_raised: false,
+            tot_deadline: None,
+            lowbat_now: 0,
+            forced_standby: None,
+            totrst: (0, 0),
         }
     }
 
@@ -229,6 +248,34 @@ impl Pcf50605 {
         }
     }
 
+    /// The 8 s the part allows after LOWBAT before it forces STANDBY.
+    pub const TIMEOUT_USEC: u64 = 8_000_000;
+
+    /// Advance the low battery model to `usec`. Returns true when this call raised LOWBAT, so the
+    /// caller can move the interrupt pin.
+    pub fn lowbat_tick(&mut self, usec: u64) -> bool {
+        self.lowbat_now = usec;
+        let Some(at) = self.lowbat_at else {
+            return false;
+        };
+        if usec < at {
+            return false;
+        }
+        self.regs[0x34] |= 0x01;
+        if let Some(d) = self.tot_deadline {
+            if usec >= d && self.forced_standby.is_none() {
+                self.forced_standby = Some(d);
+            }
+        }
+        if self.lowbat_raised {
+            return false;
+        }
+        self.lowbat_raised = true;
+        self.regs[0x04] |= 0x40;
+        self.tot_deadline = Some(usec + Self::TIMEOUT_USEC);
+        true
+    }
+
     /// The interrupt output, which the board wires to GPIO A bit 6: asserted (low on the pin)
     /// while INT1..INT3 hold a bit whose mask bit in INT1M..INT3M is clear. Reading the three
     /// registers is what releases it.
@@ -281,6 +328,14 @@ impl Pcf50605 {
             return;
         }
         self.regs[r] = val;
+        // OOCC1 bit 1 (TOTRST) restarts the time-out and clears itself.
+        if r == 0x08 && val & 0x02 != 0 {
+            self.regs[r] &= !0x02;
+            self.totrst = (self.totrst.0 + 1, self.lowbat_now);
+            if self.tot_deadline.is_some() && self.forced_standby.is_none() {
+                self.tot_deadline = Some(self.lowbat_now + Self::TIMEOUT_USEC);
+            }
+        }
         // ADCC1/ADCC2 carry the start bit and the channel select. A real conversion takes far less
         // time than the firmware's polling loop, so it resolves immediately rather than being
         // modelled as taking time — the same call made for the PLL.
@@ -366,5 +421,45 @@ impl Pcf50605 {
         // If it is wrong the I²C log will show a register being read over and over, which is
         // exactly the signature that made the old all-ones fill necessary in the first place.
         self.regs[0x32] |= 0x01;
+    }
+}
+
+#[cfg(test)]
+mod lowbat_tests {
+    use super::*;
+
+    fn write(p: &mut Pcf50605, reg: u8, val: u8) {
+        p.transfer(0x02, [reg, val, 0, 0]);
+    }
+
+    #[test]
+    fn lowbat_forces_standby_after_8_s() {
+        let mut p = Pcf50605::new();
+        p.lowbat_at = Some(1_000_000);
+        assert!(!p.lowbat_tick(500_000));
+        assert!(p.lowbat_tick(1_000_000));
+        assert_eq!(p.regs[0x34] & 1, 1);
+        assert_eq!(p.regs[0x04] & 0x40, 0x40);
+        p.lowbat_tick(8_999_999);
+        assert_eq!(p.forced_standby, None);
+        p.lowbat_tick(9_000_000);
+        assert_eq!(p.forced_standby, Some(9_000_000));
+    }
+
+    #[test]
+    fn totrst_restarts_the_time_out() {
+        let mut p = Pcf50605::new();
+        p.lowbat_at = Some(0);
+        p.lowbat_tick(0);
+        for s in 1..30u64 {
+            p.lowbat_tick(s * 1_000_000);
+            write(&mut p, 0x08, 0x02);
+        }
+        p.lowbat_tick(30_000_000);
+        assert_eq!(p.forced_standby, None);
+        assert_eq!(p.totrst.0, 29);
+        assert_eq!(p.regs[0x08] & 0x02, 0);
+        p.lowbat_tick(29_000_000 + Pcf50605::TIMEOUT_USEC);
+        assert_eq!(p.forced_standby, Some(37_000_000));
     }
 }
