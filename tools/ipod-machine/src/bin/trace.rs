@@ -840,6 +840,16 @@ fn main() {
                 }
             }
         }
+        // --power-log=FILE : the stores and transfers that move power, with their times.
+        if let Some(path) = args.iter().find_map(|a| a.strip_prefix("--power-log=")) {
+            match ipod_machine::PowerLog::create(path) {
+                Ok(l) => m.mem.power_log = Some(l),
+                Err(e) => {
+                    eprintln!("--power-log={path}: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
         // --watch-range=BASE:LEN : every write into a structure, with PC and value.
         if let Some(spec) = args.iter().find_map(|a| a.strip_prefix("--watch-range=")) {
             if let Some((b, n)) = spec.split_once(':') {

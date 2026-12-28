@@ -675,6 +675,9 @@ pub struct Memory {
     /// of an alias store in progress. The charger probe selects a data line with them.
     gpioj_out: u8,
     gpioj_level: u8,
+    /// `--power-log=FILE`: one line per store to a register that moves power (clocks, device
+    /// enables, GPIO, drive supply), per PMU or codec transfer and per ATA command.
+    pub power_log: Option<PowerLog>,
     /// The video co-processor, when modelled rather than left as passive memory.
     pub bcm: Option<Bcm>,
     /// Base of the PP I²C controller, if transactions should be logged.
@@ -2431,6 +2434,10 @@ impl Memory {
                 *e.pcs.entry(pc).or_insert(0) += 1;
             }
             if !self.internal {
+                let (pc, n, us) = (self.pc, self.icount, self.usec);
+                if let Some(log) = self.power_log.as_mut() {
+                    log.store(us, n, pc, addr, wval);
+                }
                 if addr & !3 == 0x6000_d124 && addr & 3 == 0 {
                     self.gpioj_out = wval;
                 } else if addr == 0x6000_d924 {
@@ -2759,6 +2766,7 @@ impl Bus for Memory {
                 || self.page_log.is_some()
                 || !self.read_addrs.is_empty()
                 || self.watch_range.is_some()
+                || self.power_log.is_some()
                 || self.input_probe.is_some()
             {
                 for i in 0..4 {
@@ -3686,6 +3694,10 @@ impl Memory {
                 // ninth bit of a value welded together — it can say how busy `0x1a` is and cannot
                 // say which register. That is what this is for.
                 if dev >> 1 == Wm8758::ADDR {
+                    let (n, us) = (self.icount, self.usec);
+                    if let Some(log) = self.power_log.as_mut() {
+                        log.line(us, n, format_args!("codec {:02x} {:02x}", d[0], d[1]));
+                    }
                     self.wm8758.transfer(val, d);
                 }
                 // Outside the log cap deliberately. The log is a sample; the device is not, and a
@@ -3706,6 +3718,17 @@ impl Memory {
                     }
                     pmu.lowbat_tick(usec);
                     pmu.transfer(val, d);
+                    if let Some(log) = self.power_log.as_mut() {
+                        let n = self.icount;
+                        if !read {
+                            log.line(self.usec, n, format_args!("pmu w {:02x?}", &d[..len]));
+                            if d[0] <= 0x2f && d[0] as usize + len > 0x30 {
+                                if let Some((ch, v)) = pmu.adc_log.sample().last() {
+                                    log.line(self.usec, n, format_args!("adc {ch} {v:03x}"));
+                                }
+                            }
+                        }
+                    }
                     if read {
                         // Latch the received bytes into the real data registers rather than
                         // keeping them in a shadow. These are ordinary read/write registers: the
@@ -5090,6 +5113,7 @@ impl Machine {
             usb_cable_seen: false,
             gpioj_out: 0,
             gpioj_level: 0,
+            power_log: None,
             bcm: None,
             i2c_base: None,
             i2c_log: Capped::new(4096),
@@ -10635,6 +10659,51 @@ impl Memory {
             self.usb_cable_seen = cable;
             self.gpiol_sync(0);
         }
+    }
+}
+
+/// The sink of `--power-log`. A line is `usec icount what ...`, in the order things happened.
+pub struct PowerLog {
+    out: std::io::BufWriter<std::fs::File>,
+    bcm_seen: Option<u32>,
+}
+
+impl PowerLog {
+    pub fn create(path: &str) -> std::io::Result<PowerLog> {
+        Ok(PowerLog {
+            out: std::io::BufWriter::new(std::fs::File::create(path)?),
+            bcm_seen: None,
+        })
+    }
+
+    fn line(&mut self, usec: u32, icount: u64, what: std::fmt::Arguments) {
+        use std::io::Write;
+        let _ = writeln!(self.out, "{usec} {icount} {what}");
+    }
+
+    fn store(&mut self, usec: u32, icount: u64, pc: u32, addr: u32, val: u8) {
+        match addr & !3 {
+            0x6000_6004 | 0x6000_600c | 0x6000_6020 | 0x6000_6034 | 0x6000_60a0 => {}
+            0x6000_d000..=0x6000_d9ff => {}
+            0x7000_0010..=0x7000_0084 => {}
+            0xc300_01fc if addr & 3 == 0 => {
+                return self.line(usec, icount, format_args!("ata {val:02x}"));
+            }
+            // The panel's bus is busy; one line per burst says when it is in use.
+            0x3000_0000..=0x300f_ffff => {
+                if self.bcm_seen.is_none_or(|t| usec.wrapping_sub(t) > 100_000) {
+                    self.line(usec, icount, format_args!("panel"));
+                }
+                self.bcm_seen = Some(usec);
+                return;
+            }
+            _ => return,
+        }
+        self.line(
+            usec,
+            icount,
+            format_args!("st {addr:08x} {val:02x} {pc:08x}"),
+        );
     }
 }
 
