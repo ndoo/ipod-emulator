@@ -116,6 +116,8 @@ pub struct Pcf50605 {
     /// tally of the capped log, so on a poll-heavy boot it reported the first 4 096 conversions'
     /// distribution under a header that read as a total.
     pub adc_by_channel: BTreeMap<u8, (u64, u16)>,
+    /// What ADC input 5 (ADCIN2) reads while a charger is plugged in, in 10 bits.
+    pub adcin2: Option<u16>,
     pub reads: u64,
     pub writes: u64,
     /// `--pmu-lowbat=SECONDS`: simulated time at which the cell falls below the BVMC threshold.
@@ -164,6 +166,7 @@ impl Pcf50605 {
             written: BTreeMap::new(),
             adc_log: Capped::new(4096),
             adc_by_channel: BTreeMap::new(),
+            adcin2: None,
             reads: 0,
             writes: 0,
             lowbat_at: None,
@@ -381,6 +384,7 @@ impl Pcf50605 {
                 // print **"Battery empty! RECHARGE! Shutting down…"** and power off after a
                 // complete, disk-mounting boot — its danger threshold is 3400 mV.
                 0x0 | 0x1 | 0x2 | 0xc => 0x2c0, // 704 -> 4125 mV, a charged, not-full cell
+                0x5 => self.adcin2.unwrap_or(0x200),
                 0x4 => 0x200,                   // battery temperature — mid-scale, i.e. not hot
                 _ => 0x200,                     // unknown channels
             },
@@ -444,6 +448,19 @@ mod lowbat_tests {
         assert_eq!(p.forced_standby, None);
         p.lowbat_tick(9_000_000);
         assert_eq!(p.forced_standby, Some(9_000_000));
+    }
+
+    #[test]
+    fn adc_input_5_reads_the_charger_line() {
+        let mut p = Pcf50605::new();
+        let read = |p: &mut Pcf50605| {
+            write(p, 0x2f, 0x0b);
+            p.transfer(0x00, [0x30, 0, 0, 0]);
+            (p.regs[0x30] as u16) << 2 | (p.regs[0x31] & 3) as u16
+        };
+        assert_eq!(read(&mut p), 0x200);
+        p.adcin2 = Some(0x6d << 2);
+        assert_eq!(read(&mut p), 0x6d << 2);
     }
 
     #[test]

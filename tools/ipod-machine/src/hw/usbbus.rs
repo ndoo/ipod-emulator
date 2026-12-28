@@ -32,6 +32,12 @@ pub const OUT: u8 = 0x05;
 pub const IN: u8 = 0x06;
 pub const QUIT: u8 = 0x07;
 pub const GET_STATE: u8 = 0x08;
+/// The bus goes idle long enough to suspend the port, and leaves that state.
+pub const SUSPEND: u8 = 0x09;
+pub const RESUME: u8 = 0x0a;
+/// Answered once the simulated clock has advanced by the payload, a `u32` LE of microseconds, or
+/// has reached it when `aux` is 1. The answer carries the clock.
+pub const WAIT: u8 = 0x0b;
 /// Device to host.
 pub const STATE: u8 = 0x81;
 pub const RESULT: u8 = 0x82;

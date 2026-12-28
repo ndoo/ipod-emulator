@@ -671,6 +671,10 @@ pub struct Memory {
     pub usb: Option<Box<Usb>>,
     /// The cable state last written to GPIO L.
     usb_cable_seen: bool,
+    /// GPIO J outputs as driven through the port register or its masked alias, and the level byte
+    /// of an alias store in progress. The charger probe selects a data line with them.
+    gpioj_out: u8,
+    gpioj_level: u8,
     /// The video co-processor, when modelled rather than left as passive memory.
     pub bcm: Option<Bcm>,
     /// Base of the PP I²C controller, if transactions should be logged.
@@ -2426,6 +2430,15 @@ impl Memory {
                 e.last_at = n;
                 *e.pcs.entry(pc).or_insert(0) += 1;
             }
+            if !self.internal {
+                if addr & !3 == 0x6000_d124 && addr & 3 == 0 {
+                    self.gpioj_out = wval;
+                } else if addr == 0x6000_d924 {
+                    self.gpioj_level = wval;
+                } else if addr == 0x6000_d925 {
+                    self.gpioj_out = (self.gpioj_out & !wval) | (self.gpioj_level & wval);
+                }
+            }
             if let Some((base, len)) = self.watch_range {
                 if !self.internal && addr.wrapping_sub(base) < len {
                     let (pc, v, n) = (self.pc, wval, self.icount);
@@ -3682,7 +3695,15 @@ impl Memory {
                     let len = (((val >> 1) & 3) as usize + 1).min(4);
                     let read = val & 0x20 != 0;
                     let usec = self.usec as u64;
+                    let charger = self.usb.as_ref().and_then(|u| u.charger());
                     let pmu = self.pmu.as_mut().unwrap();
+                    if let Some((a, b)) = charger {
+                        pmu.adcin2 = Some(match self.gpioj_out & 0x18 {
+                            0x10 => (a as u16) << 2,
+                            0x08 => (b as u16) << 2,
+                            _ => 0,
+                        });
+                    }
                     pmu.lowbat_tick(usec);
                     pmu.transfer(val, d);
                     if read {
@@ -5067,6 +5088,8 @@ impl Machine {
             ata: None,
             usb: None,
             usb_cable_seen: false,
+            gpioj_out: 0,
+            gpioj_level: 0,
             bcm: None,
             i2c_base: None,
             i2c_log: Capped::new(4096),

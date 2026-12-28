@@ -1249,7 +1249,16 @@ fn main() {
         {
             let socket = args.iter().find_map(|a| a.strip_prefix("--usb-socket="));
             let plain = args.iter().find(|a| *a == "--usb" || a.starts_with("--usb="));
-            if socket.is_some() || plain.is_some() {
+            // --usb-charger=A,B : a charger in place of a host. A and B are the 8-bit readings of PMU
+            // ADC input 5 with GPIO J4 high and with GPIO J3 high. --usb-charger-at=SECONDS plugs it
+            // in later. --usb-dcp is a charger that joins the two data lines.
+            let dcp = args.iter().any(|a| a == "--usb-dcp");
+            let charger = args
+                .iter()
+                .find_map(|a| a.strip_prefix("--usb-charger="))
+                .and_then(|v| v.split_once(','))
+                .and_then(|(a, b)| Some((parse_addr(a)? as u8, parse_addr(b)? as u8)));
+            if socket.is_some() || plain.is_some() || charger.is_some() || dcp {
                 let endpoints = args
                     .iter()
                     .find_map(|a| a.strip_prefix("--usb=").or_else(|| a.strip_prefix("--usb-endpoints=")))
@@ -1273,6 +1282,13 @@ fn main() {
                         .find_map(|a| a.strip_prefix("--usb-deaf="))
                         .and_then(|v| v.parse::<u32>().ok())
                         .unwrap_or(0),
+                    charger,
+                    dcp,
+                    charger_at: args
+                        .iter()
+                        .find_map(|a| a.strip_prefix("--usb-charger-at="))
+                        .and_then(|v| v.parse::<f64>().ok())
+                        .map_or(0, |s| (s * 1e6) as u32),
                 });
                 if let Some(path) = socket {
                     match ipod_machine::hw::usbbus::Link::listen(std::path::Path::new(path)) {

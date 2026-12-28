@@ -83,6 +83,7 @@ const STS_URI: u32 = 1 << 6;
 const STS_SRI: u32 = 1 << 7;
 const STS_HCH: u32 = 1 << 12;
 const STS_NAKI: u32 = 1 << 16;
+const STS_SLI: u32 = 1 << 8;
 const STS_W1C: u32 = STS_UI | STS_UEI | STS_PCI | STS_SEI | STS_URI | STS_SRI | (1 << 8) | STS_NAKI;
 const INTR_MASK: u32 = 0x1ff | STS_NAKI;
 const INTR_SRE: u32 = STS_SRI;
@@ -90,9 +91,11 @@ const INTR_SRE: u32 = STS_SRI;
 const PORT_CCS: u32 = 1 << 0;
 const PORT_CSC: u32 = 1 << 1;
 const PORT_PE: u32 = 1 << 2;
+const PORT_SUSP: u32 = 1 << 7;
 const PORT_PR: u32 = 1 << 8;
 const PORT_HSP: u32 = 1 << 9;
 const PORT_LS_J: u32 = 1 << 10;
+const PORT_LS_BOTH: u32 = 3 << 10;
 const PORT_PFSC: u32 = 1 << 24;
 /// The bits software can write: FPR, PP, PO, PIC, PTC, the wake enables, PHCD, PFSC, PTS2, PTW,
 /// STS and PTS.
@@ -150,6 +153,14 @@ pub struct Config {
     /// The Nth transfer primed on endpoint 1 IN (pipe 3) is never answered: every IN token of it
     /// times out until the pipe is flushed, the controller reset or the bus reset. Zero is off.
     pub deaf: u32,
+    /// A charger instead of a host: 5 V is present, both data lines read high and nobody
+    /// enumerates. The pair is what PMU ADC input 5 reads, in 8 bits, with GPIO J4 driven high
+    /// and with J3 driven high.
+    pub charger: Option<(u8, u8)>,
+    /// A charger that joins D+ and D-: both read high once the run bit has the pull-up on.
+    pub dcp: bool,
+    /// Simulated microseconds from power-on at which the charger is plugged in.
+    pub charger_at: u32,
 }
 
 impl Default for Config {
@@ -160,6 +171,9 @@ impl Default for Config {
             strict_phy: false,
             slow_us: 0,
             deaf: 0,
+            charger: None,
+            dcp: false,
+            charger_at: 0,
         }
     }
 }
@@ -234,6 +248,8 @@ pub struct Usb {
     present: bool,
     speed: u8,
     reset_due: Option<u32>,
+    suspended: bool,
+    wait_until: Option<u32>,
     reset_hs: bool,
     now: u32,
     last_frame: u32,
@@ -286,6 +302,8 @@ impl Usb {
             present: false,
             speed: 2,
             reset_due: None,
+            suspended: false,
+            wait_until: None,
             reset_hs: true,
             now: 0,
             last_frame: 0,
@@ -295,6 +313,7 @@ impl Usb {
         };
         u.controller_reset("power-on");
         u.stats.controller_resets = 0;
+        u.cable = (u.cfg.charger.is_some() || u.cfg.dcp) && u.cfg.charger_at == 0;
         u
     }
 
@@ -309,6 +328,11 @@ impl Usb {
     /// The host asked the emulator to stop.
     pub fn quit_requested(&self) -> bool {
         self.quit
+    }
+
+    /// What the charger probe reads, while a charger is plugged in.
+    pub fn charger(&self) -> Option<(u8, u8)> {
+        self.cfg.charger.filter(|_| self.cable)
     }
 
     pub fn cable(&self) -> bool {
@@ -367,6 +391,7 @@ impl Usb {
     }
 
     fn bus_reset_effects(&mut self) {
+        self.suspended = false;
         self.addr = 0;
         self.addr_staged = None;
         self.setupstat = 0;
@@ -381,6 +406,9 @@ impl Usb {
         let mut v = self.portsc_rw;
         if self.present {
             v |= PORT_CCS | PORT_PE;
+            if self.suspended {
+                v |= PORT_SUSP;
+            }
             if self.reset_due.is_some() {
                 v |= PORT_PR;
             } else {
@@ -390,6 +418,9 @@ impl Usb {
                 v |= PORT_HSP;
             }
             v |= (self.speed as u32 & 3) << 26;
+        }
+        if self.cable && (self.cfg.charger.is_some() || self.cfg.dcp && self.running()) {
+            v |= PORT_LS_BOTH;
         }
         if self.csc {
             v |= PORT_CSC;
@@ -1117,6 +1148,27 @@ impl Usb {
                 self.begin_reset(f.aux & 1 != 0);
                 None
             }
+            usbbus::SUSPEND | usbbus::RESUME => {
+                let on = f.kind == usbbus::SUSPEND;
+                if self.present && on != self.suspended {
+                    self.suspended = on;
+                    self.usbsts |= if on { STS_SLI | STS_PCI } else { STS_PCI };
+                    self.note(if on { "suspend" } else { "resume" }.into());
+                }
+                Some(self.state_frame())
+            }
+            usbbus::WAIT => {
+                let us = f
+                    .data
+                    .first_chunk::<4>()
+                    .map_or(0, |b| u32::from_le_bytes(*b));
+                self.wait_until = Some(if f.aux == 1 {
+                    us
+                } else {
+                    self.now.wrapping_add(us)
+                });
+                None
+            }
             usbbus::SETUP => Some(self.do_setup(dma, &f)),
             usbbus::OUT => Some(self.do_out(dma, &f)),
             usbbus::IN => Some(self.do_in(dma, &f)),
@@ -1132,7 +1184,18 @@ impl Usb {
                 self.finish_reset();
             }
         }
-        if self.usbintr & INTR_SRE != 0 && self.present {
+        if (self.cfg.charger.is_some() || self.cfg.dcp) && !self.cable && usec >= self.cfg.charger_at {
+            self.set_cable(true);
+        }
+        if let Some(t) = self.wait_until {
+            if usec.wrapping_sub(t) < 0x8000_0000 {
+                self.wait_until = None;
+                let mut f = self.result(0xff, usbbus::ACK);
+                f.data = usec.to_le_bytes().to_vec();
+                self.send(f);
+            }
+        }
+        if self.usbintr & INTR_SRE != 0 && self.present && !self.suspended {
             let frame = usec / if self.speed == 2 { 125 } else { 1000 };
             if frame != self.last_frame {
                 self.last_frame = frame;
@@ -1273,6 +1336,66 @@ mod tests {
         f.aux = 1;
         assert!(u.handle(ram, f).is_none());
         u.service(10_000, ram);
+    }
+
+    #[test]
+    fn a_charger_holds_both_lines_high_from_its_plug_time() {
+        let mut u = Usb::new(Config {
+            charger: Some((0, 0x6d)),
+            charger_at: 5_000,
+            ..Config::default()
+        });
+        let mut ram = Ram(vec![0; 0x100]);
+        u.glue(DEV_EN, DEV_USB0);
+        u.glue(DEV_INIT2, INIT_USB);
+        u.service(4_999, &mut ram);
+        assert_eq!(u.charger(), None);
+        assert_ne!(r32(&mut u, PORTSC1) >> 10 & 3, 3);
+        u.service(5_000, &mut ram);
+        assert_eq!(u.charger(), Some((0, 0x6d)));
+        assert_eq!(r32(&mut u, PORTSC1) >> 10 & 3, 3);
+    }
+
+    #[test]
+    fn joined_lines_follow_the_pull_up() {
+        let mut u = Usb::new(Config {
+            dcp: true,
+            ..Config::default()
+        });
+        let mut ram = Ram(vec![0; 0x100]);
+        u.glue(DEV_EN, DEV_USB0);
+        u.glue(DEV_INIT2, INIT_USB);
+        assert_eq!(r32(&mut u, PORTSC1) >> 10 & 3, 0);
+        w32(&mut u, &mut ram, USBMODE, 2);
+        w32(&mut u, &mut ram, USBCMD, CMD_RS);
+        assert_eq!(r32(&mut u, PORTSC1) >> 10 & 3, 3);
+    }
+
+    #[test]
+    fn suspend_and_resume_show_in_the_port_and_the_status() {
+        let (mut u, mut ram) = up(3);
+        reset_host(&mut u, &mut ram);
+        w32(&mut u, &mut ram, USBSTS, 0xffff_ffff);
+        u.handle(&mut ram, Frame::new(usbbus::SUSPEND));
+        assert_ne!(r32(&mut u, PORTSC1) & PORT_SUSP, 0);
+        assert_eq!(r32(&mut u, USBSTS) & (STS_SLI | STS_PCI), STS_SLI | STS_PCI);
+        w32(&mut u, &mut ram, USBSTS, 0xffff_ffff);
+        u.handle(&mut ram, Frame::new(usbbus::RESUME));
+        assert_eq!(r32(&mut u, PORTSC1) & PORT_SUSP, 0);
+        assert_eq!(r32(&mut u, USBSTS) & (STS_SLI | STS_PCI), STS_PCI);
+    }
+
+    #[test]
+    fn a_wait_ends_when_the_clock_reaches_it() {
+        let (mut u, mut ram) = up(3);
+        u.service(1_000, &mut ram);
+        let mut f = Frame::new(usbbus::WAIT);
+        f.data = 500u32.to_le_bytes().to_vec();
+        assert!(u.handle(&mut ram, f).is_none());
+        u.service(1_499, &mut ram);
+        assert_eq!(u.wait_until, Some(1_500));
+        u.service(1_500, &mut ram);
+        assert_eq!(u.wait_until, None);
     }
 
     #[test]
